@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>लाइव सुनें</title>
+<meta name="theme-color" content="#111111">
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;text-align:center}
+h1{font-size:22px;margin:10px 0}
+#status{margin:16px;color:#00ff88;font-weight:700;font-size:19px;min-height:26px;max-width:440px}
+#playBtn{width:230px;height:230px;border-radius:50%;border:4px solid #fff;background:#22c55e;color:#000;font-size:34px;font-weight:800;margin:20px 0;display:none;touch-action:manipulation}
+#liveDot{width:16px;height:16px;border-radius:50%;background:#ff3b30;display:none;margin-top:10px;box-shadow:0 0 14px #ff3b30}
+</style>
+<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+</head>
+<body>
+<h1 aria-hidden="true">🎧 लाइव सुनें</h1>
+<div id="status" role="status" aria-live="polite" aria-atomic="true">जुड़ रहे हैं…</div>
+<button id="playBtn" aria-label="सुनिए। लाइव प्रसारण सुनने के लिए दबाएँ">▶️<br>सुनिए</button>
+<div id="liveDot" aria-hidden="true"></div>
+<audio id="radio" playsinline></audio>
+
+<script>
+// ---------- HD audio: accept up to 128 kbps stereo ----------
+function mungeSdp(sdp){
+  try{
+    const lines=sdp.split('\r\n');
+    const opusPts=lines.filter(l=>/^a=rtpmap:\d+\s+opus\/48000/i.test(l)).map(l=>l.split(' ')[0].split(':')[1]);
+    return lines.map(l=>{
+      if(/^a=fmtp:\d+\s/.test(l)&&opusPts.some(pt=>l.indexOf('a=fmtp:'+pt+' ')===0)){
+        if(/maxaveragebitrate=\d+/.test(l)) l=l.replace(/maxaveragebitrate=\d+/,'maxaveragebitrate=128000'); else l+=';maxaveragebitrate=128000';
+        if(!/(^|;)stereo=1/.test(l)) l+=';stereo=1';
+        if(!/(^|;)sprop-stereo=1/.test(l)) l+=';sprop-stereo=1';
+        if(!/(^|;)usedtx=\d/.test(l)) l+=';usedtx=0';
+      }
+      return l;
+    }).join('\r\n');
+  }catch(e){ return sdp; }
+}
+(function(){
+  const orig=RTCPeerConnection.prototype.setLocalDescription;
+  RTCPeerConnection.prototype.setLocalDescription=function(desc){
+    try{ if(desc&&desc.sdp) desc={type:desc.type,sdp:mungeSdp(desc.sdp)}; }catch(e){}
+    return orig.call(this,desc);
+  };
+})();
+
+const statusEl=document.getElementById('status'), playBtn=document.getElementById('playBtn');
+const liveDot=document.getElementById('liveDot'), audio=document.getElementById('radio');
+const channel=(location.hash||'').replace(/^#/,'').trim();
+const peerConfig={config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]}};
+let peer=null, conn=null, currentCall=null, gotStream=false, retryTimer=null;
+
+function setStatus(t){ statusEl.textContent=t; }
+function showPlay(show){ playBtn.style.display=show?'block':'none'; }
+
+async function tryPlay(){
+  try{
+    await audio.play();
+    showPlay(false);
+    setStatus('सुन रहे हैं। लाइव प्रसारण चालू है।');
+  }catch(e){
+    // Autoplay blocked: the one big button is the only fallback
+    showPlay(true);
+    setStatus('लाइव प्रसारण मिल गया। सुनने के लिए "सुनिए" बटन दबाएँ।');
+  }
+}
+playBtn.addEventListener('click',()=>{ showPlay(false); tryPlay(); });
+
+function connect(){
+  if(!channel){ setStatus('ये लिंक अधूरा है। पूरा लिंक खोलें।'); return; }
+  setStatus('जुड़ रहे हैं…');
+  try{ if(peer) peer.destroy(); }catch(e){}
+  gotStream=false;
+  peer=new Peer(peerConfig);
+  peer.on('open',()=>{
+    conn=peer.connect('hiral-live-'+channel,{reliable:true});
+    conn.on('open',()=>{ setStatus('प्रसारण खोजा जा रहा है…'); });
+    conn.on('close',()=>{ if(!gotStream) scheduleRetry('प्रसारण अभी बंद है या नेट धीमा है। फिर कोशिश हो रही है…'); });
+  });
+  peer.on('call',call=>{
+    currentCall=call;
+    call.answer();
+    call.on('stream',s=>{
+      gotStream=true;
+      audio.srcObject=s;
+      liveDot.style.display='block';
+      tryPlay();
+    });
+    call.on('close',()=>{ liveDot.style.display='none'; audio.srcObject=null; setStatus('प्रसारण बंद हो गया।'); scheduleRetry('फिर जुड़ने की कोशिश हो रही है…'); });
+    call.on('error',()=>{ scheduleRetry('फिर जुड़ने की कोशिश हो रही है…'); });
+  });
+  peer.on('disconnected',()=>{ try{peer.reconnect();}catch(e){} });
+  peer.on('error',err=>{
+    if(err && (err.type==='peer-unavailable')){ scheduleRetry('प्रसारण अभी बंद है। जैसे ही शुरू होगा, अपने आप जुड़ जाएगा।'); }
+  });
+}
+function scheduleRetry(msg){
+  if(gotStream) return;
+  setStatus(msg);
+  if(retryTimer) clearTimeout(retryTimer);
+  retryTimer=setTimeout(connect,5000);
+}
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible' && !gotStream) connect(); });
+connect();
+
+// ---------- test hooks (agent verification) ----------
+window.__lstats=async function(){
+  const r={hasStream:!!audio.srcObject, playing:!audio.paused, status:statusEl.textContent, gotStream:gotStream, playButtonShown:playBtn.style.display!=='none'};
+  if(currentCall && currentCall.peerConnection){
+    const pc=currentCall.peerConnection; r.connState=pc.connectionState;
+    let bytes=0;(await pc.getStats()).forEach(x=>{ if(x.type==='inbound-rtp'&&x.kind==='audio'){ bytes+=x.bytesReceived; r.jitter=x.jitter; } });
+    r.bytesReceived=bytes;
+  }
+  return r;
+};
+</script>
+</body>
+</html>
