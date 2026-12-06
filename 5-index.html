@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>लाइव प्रसारण - आपकी आवाज़</title>
+<link rel="manifest" href="./manifest.json">
+<meta name="theme-color" content="#111111">
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#fff;display:flex;flex-direction:column;align-items:center;min-height:100vh;margin:0;padding:20px;text-align:center}
+h1{font-size:22px;margin:10px 0}
+#status{margin:14px;color:#00ff88;font-weight:700;font-size:19px;min-height:26px;max-width:440px}
+#bigBtn{width:230px;height:230px;border-radius:50%;border:4px solid #fff;background:#22c55e;color:#000;font-size:26px;font-weight:800;margin:18px 0;touch-action:manipulation;user-select:none}
+#bigBtn.live{background:#ff3b30;color:#fff;box-shadow:0 0 40px #ff3b30}
+.row{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin-top:12px}
+button.ctl{padding:14px 22px;border-radius:12px;border:2px solid #555;background:#1f2937;color:#fff;font-weight:700;font-size:16px}
+button.ctl.on{background:#22c55e;color:#000;border-color:#22c55e}
+button.ctl:disabled{opacity:0.35}
+#musicName{color:#ccc;font-size:14px;margin-top:8px;min-height:18px;max-width:440px;word-break:break-all}
+#linkBox{background:#222;padding:10px 12px;border-radius:8px;width:95%;max-width:440px;font-size:12px;word-break:break-all;color:#aaa;margin-top:16px}
+.hint{color:#888;font-size:13px;margin-top:10px;max-width:440px}
+</style>
+<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+</head>
+<body>
+<h1 aria-hidden="true">🎙️ लाइव प्रसारण</h1>
+<div id="status" role="status" aria-live="polite" aria-atomic="true">प्रसारण बंद है। शुरू करने के लिए बड़ा बटन दबाएँ।</div>
+<button id="bigBtn" aria-pressed="false" aria-label="प्रसारण शुरू करें">प्रसारण<br>शुरू करें</button>
+
+<div class="row">
+  <button id="muteBtn" class="ctl" role="switch" aria-checked="false" aria-label="माइक बंद करें। अभी माइक चालू है" disabled>🎤 माइक चालू</button>
+  <button id="musicPickBtn" class="ctl" aria-label="अपने फ़ोन से गाना चुनें" disabled>🎵 गाना चुनें</button>
+  <button id="musicPlayBtn" class="ctl" aria-label="गाना चलाएँ या रोकें" disabled>▶️ गाना चलाएँ</button>
+  <button id="musicStopBtn" class="ctl" aria-label="गाना पूरी तरह बंद करें" disabled>⏹️ गाना बंद</button>
+</div>
+<div id="musicName" aria-live="polite"></div>
+
+<div class="row">
+  <button id="copyBtn" class="ctl" aria-label="सुनने वालों के लिए लिंक कॉपी करें">🔗 लिंक कॉपी करें</button>
+  <button id="shareBtn" class="ctl" aria-label="सुनने वालों के लिए लिंक शेयर करें">📤 लिंक शेयर करें</button>
+</div>
+<div id="linkBox" aria-label="सुनने वालों का लिंक"></div>
+<div class="hint">ये लिंक सिर्फ़ उन्हें दें जिन्हें आप सुनाना चाहते हैं। जो लिंक खोलेगा, वो सीधे सुनने लगेगा।</div>
+<input type="file" id="fileInput" accept="audio/*" style="display:none">
+
+<script>
+// ---------- HD audio: ask Opus for 128 kbps stereo, no DTX ----------
+function mungeSdp(sdp){
+  try{
+    const lines=sdp.split('\r\n');
+    const opusPts=lines.filter(l=>/^a=rtpmap:\d+\s+opus\/48000/i.test(l)).map(l=>l.split(' ')[0].split(':')[1]);
+    return lines.map(l=>{
+      if(/^a=fmtp:\d+\s/.test(l)&&opusPts.some(pt=>l.indexOf('a=fmtp:'+pt+' ')===0)){
+        if(/maxaveragebitrate=\d+/.test(l)) l=l.replace(/maxaveragebitrate=\d+/,'maxaveragebitrate=128000'); else l+=';maxaveragebitrate=128000';
+        if(!/(^|;)stereo=1/.test(l)) l+=';stereo=1';
+        if(!/(^|;)sprop-stereo=1/.test(l)) l+=';sprop-stereo=1';
+        if(!/(^|;)usedtx=\d/.test(l)) l+=';usedtx=0';
+      }
+      return l;
+    }).join('\r\n');
+  }catch(e){ return sdp; }
+}
+(function(){
+  const orig=RTCPeerConnection.prototype.setLocalDescription;
+  RTCPeerConnection.prototype.setLocalDescription=function(desc){
+    try{ if(desc&&desc.sdp) desc={type:desc.type,sdp:mungeSdp(desc.sdp)}; }catch(e){}
+    return orig.call(this,desc);
+  };
+})();
+
+const $=id=>document.getElementById(id);
+const statusEl=$('status'), bigBtn=$('bigBtn'), muteBtn=$('muteBtn'), linkBox=$('linkBox');
+const musicName=$('musicName'), fileInput=$('fileInput');
+const LISTENER_BASE='https://rathodhiren066.github.io/live-broadcast/listen.html';
+const peerConfig={config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]}};
+
+// ---------- stable random channel id ----------
+let channel=localStorage.getItem('live-broadcast-channel');
+if(!channel){
+  const a=new Uint8Array(12); crypto.getRandomValues(a);
+  channel=Array.from(a).map(b=>b.toString(16).padStart(2,'0')).join('');
+  localStorage.setItem('live-broadcast-channel',channel);
+}
+const listenerLink=LISTENER_BASE+'#'+channel;
+linkBox.textContent=listenerLink;
+
+let peer=null, live=false, wakeLock=null, mixStream=null;
+let mixCtx=null, mixDest=null, micStream=null, micGain=null;
+let musicEl=null, musicSrc=null, musicGain=null, musicFile=null, musicOn=false;
+const listeners=new Map(); // peerId -> {conn, call}
+
+function setStatus(t){ statusEl.textContent=t; }
+function listenerStatus(){
+  const n=listeners.size;
+  return live?('प्रसारण चालू है। '+(n===0?'अभी कोई श्रोता नहीं जुड़ा है':n+' श्रोता सुन रहे हैं')):'प्रसारण बंद है।';
+}
+function refreshCounts(){ if(live) setStatus(listenerStatus()); }
+
+// ---------- wake lock ----------
+async function lockScreen(){
+  try{ if('wakeLock' in navigator){ wakeLock=await navigator.wakeLock.request('screen'); } }catch(e){}
+}
+async function unlockScreen(){ try{ if(wakeLock){ await wakeLock.release(); wakeLock=null; } }catch(e){} }
+document.addEventListener('visibilitychange',()=>{ if(live && document.visibilityState==='visible') lockScreen(); });
+
+// ---------- audio graph: mic + music mixed ----------
+async function buildMix(fromMicStream){
+  mixCtx=new (window.AudioContext||window.webkitAudioContext)();
+  if(mixCtx.state==='suspended') await mixCtx.resume();
+  mixDest=mixCtx.createMediaStreamDestination();
+  micStream=fromMicStream;
+  const src=mixCtx.createMediaStreamSource(micStream);
+  micGain=mixCtx.createGain(); micGain.gain.value=1;
+  src.connect(micGain); micGain.connect(mixDest);
+  if(musicEl) attachMusic();
+  return mixDest.stream;
+}
+function attachMusic(){
+  if(!musicEl) return;
+  try{
+    if(!musicSrc){ musicSrc=mixCtx.createMediaElementSource(musicEl); musicGain=mixCtx.createGain(); musicGain.gain.value=0.9; musicSrc.connect(musicGain); musicGain.connect(mixCtx.destination); }
+    musicGain.connect(mixDest);
+  }catch(e){}
+}
+function detachMusic(){ try{ if(musicGain) musicGain.disconnect(mixDest); }catch(e){} }
+
+// ---------- broadcasting ----------
+async function startBroadcast(stream){
+  mixStream = await buildMix(stream);
+  peer=new Peer('hiral-live-'+channel, peerConfig);
+  peer.on('open',()=>{ setStatus(listenerStatus()); });
+  peer.on('connection',conn=>{
+    conn.on('open',()=>{
+      listeners.set(conn.peer,{conn,call:null});
+      const call=peer.call(conn.peer, mixStream);
+      const rec=listeners.get(conn.peer); if(rec) rec.call=call;
+      call.on('close',()=>{});
+      refreshCounts();
+    });
+    conn.on('close',()=>{ listeners.delete(conn.peer); refreshCounts(); });
+    conn.on('error',()=>{ listeners.delete(conn.peer); refreshCounts(); });
+  });
+  peer.on('call',call=>{ call.answer(mixStream); });
+  peer.on('disconnected',()=>{ try{peer.reconnect();}catch(e){} });
+  peer.on('error',err=>{
+    if(err && err.type==='unavailable-id') setStatus('ये चैनल पहले से कहीं और खुला है। दूसरे पेज/डिवाइस पर प्रसारण बंद करें।');
+  });
+  live=true;
+  bigBtn.classList.add('live'); bigBtn.setAttribute('aria-pressed','true');
+  bigBtn.innerHTML='प्रसारण<br>बंद करें'; bigBtn.setAttribute('aria-label','प्रसारण बंद करें');
+  muteBtn.disabled=false; $('musicPickBtn').disabled=false; $('copyBtn').disabled=false;
+  lockScreen();
+}
+async function stopBroadcast(){
+  live=false;
+  listeners.forEach(r=>{ try{r.conn&&r.conn.close();}catch(e){} try{r.call&&r.call.close();}catch(e){} });
+  listeners.clear();
+  if(peer){ try{peer.destroy();}catch(e){} peer=null; }
+  if(micStream){ micStream.getTracks().forEach(t=>t.stop()); micStream=null; }
+  if(musicEl){ musicEl.pause(); }
+  if(mixCtx){ try{await mixCtx.close();}catch(e){} mixCtx=null; mixDest=null; musicSrc=null; musicGain=null; }
+  unlockScreen();
+  bigBtn.classList.remove('live'); bigBtn.setAttribute('aria-pressed','false');
+  bigBtn.innerHTML='प्रसारण<br>शुरू करें'; bigBtn.setAttribute('aria-label','प्रसारण शुरू करें');
+  muteBtn.disabled=true; $('musicPickBtn').disabled=true; $('musicPlayBtn').disabled=true; $('musicStopBtn').disabled=true;
+  setMuteUI(false);
+  setStatus('प्रसारण बंद है। शुरू करने के लिए बड़ा बटन दबाएँ।');
+}
+bigBtn.addEventListener('click', async ()=>{
+  if(live){ await stopBroadcast(); return; }
+  bigBtn.disabled=true; setStatus('माइक की अनुमति माँगी जा रही है…');
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,sampleRate:48000,channelCount:1}});
+    await startBroadcast(stream);
+    setStatus(listenerStatus());
+  }catch(e){
+    setStatus('माइक नहीं मिला: '+e.message+'। माइक की अनुमति देकर फिर कोशिश करें।');
+  }
+  bigBtn.disabled=false;
+});
+
+// ---------- mute ----------
+let muted=false;
+function setMuteUI(m){
+  muted=m;
+  muteBtn.setAttribute('aria-checked',m?'true':'false');
+  muteBtn.textContent=m?'🔇 माइक बंद':'🎤 माइक चालू';
+  muteBtn.setAttribute('aria-label',m?'माइक चालू करें। अभी माइक बंद है':'माइक बंद करें। अभी माइक चालू है');
+  muteBtn.classList.toggle('on',m);
+}
+muteBtn.addEventListener('click',()=>{
+  if(!micStream) return;
+  const t=micStream.getAudioTracks()[0]; if(!t) return;
+  t.enabled=muted; // flip: currently muted -> enable
+  setMuteUI(!muted);
+  setStatus((muted?'माइक बंद कर दिया गया। ':'माइक चालू कर दिया गया। ')+listenerStatus());
+  if(navigator.vibrate) navigator.vibrate(50);
+});
+
+// ---------- music ----------
+$('musicPickBtn').addEventListener('click',()=>fileInput.click());
+fileInput.addEventListener('change',()=>{
+  const f=fileInput.files && fileInput.files[0]; if(!f) return;
+  musicFile=f;
+  if(!musicEl) musicEl=new Audio();
+  musicEl.src=URL.createObjectURL(f);
+  musicEl.loop=true;
+  musicName.textContent='चुना गया गाना: '+f.name;
+  $('musicPlayBtn').disabled=false; $('musicStopBtn').disabled=false;
+  setStatus('गाना चुना गया: '+f.name+'। गाना चलाएँ दबाकर प्रसारण में जोड़ें।');
+});
+$('musicPlayBtn').addEventListener('click', async ()=>{
+  if(!musicEl||!musicFile) return;
+  if(musicOn){ musicEl.pause(); musicOn=false; $('musicPlayBtn').innerHTML='▶️ गाना चलाएँ'; $('musicPlayBtn').setAttribute('aria-label','गाना चलाएँ'); setStatus('गाना रोक दिया गया। '+listenerStatus()); return; }
+  try{
+    attachMusic();
+    if(mixCtx && mixCtx.state==='suspended') await mixCtx.resume();
+    await musicEl.play();
+    musicOn=true; $('musicPlayBtn').innerHTML='⏸️ गाना रोकें'; $('musicPlayBtn').setAttribute('aria-label','गाना रोकें');
+    setStatus('गाना प्रसारण में चल रहा है: '+musicFile.name+'। '+listenerStatus());
+  }catch(e){ setStatus('गाना नहीं चल पाया: '+e.message); }
+});
+$('musicStopBtn').addEventListener('click',()=>{
+  if(!musicEl) return;
+  musicEl.pause(); musicEl.currentTime=0; musicOn=false;
+  detachMusic();
+  $('musicPlayBtn').innerHTML='▶️ गाना चलाएँ'; $('musicPlayBtn').setAttribute('aria-label','गाना चलाएँ');
+  setStatus('गाना पूरी तरह बंद कर दिया गया। '+listenerStatus());
+});
+
+// ---------- link copy / share ----------
+$('copyBtn').addEventListener('click', async ()=>{
+  try{ await navigator.clipboard.writeText(listenerLink); setStatus('लिंक कॉपी हो गया! अब कहीं भी पेस्ट करें। '+listenerStatus()); }
+  catch(e){
+    const ta=document.createElement('textarea'); ta.value=listenerLink; document.body.appendChild(ta); ta.select();
+    try{ document.execCommand('copy'); setStatus('लिंक कॉपी हो गया!'); }catch(e2){ setStatus('कॉपी नहीं हुआ। लिंक नीचे बॉक्स में लिखा है।'); }
+    ta.remove();
+  }
+});
+$('shareBtn').addEventListener('click', async ()=>{
+  if(navigator.share){
+    try{ await navigator.share({title:'मेरा लाइव प्रसारण सुनें', text:'ये लिंक खोलते ही मेरा लाइव प्रसारण सुनाई देगा:', url:listenerLink}); }catch(e){}
+  } else { $('copyBtn').click(); }
+});
+
+// ---------- test hooks (agent verification) ----------
+window.__fakeStart=async function(){
+  if(live) return 'already live';
+  const ctx=new (window.AudioContext||window.webkitAudioContext)();
+  const osc=ctx.createOscillator(); osc.frequency.value=440;
+  const g=ctx.createGain(); g.gain.value=0.2;
+  const dest=ctx.createMediaStreamDestination();
+  osc.connect(g); g.connect(dest); osc.start();
+  await startBroadcast(dest.stream);
+  return 'live';
+};
+window.__stats=async function(){
+  if(!peer) return {live:false};
+  const out=[];
+  const conns=Object.values(peer.connections).flat();
+  for(const c of conns){
+    const pc=c.peerConnection; if(!pc) continue;
+    let bytes=0, pkts=0;
+    (await pc.getStats()).forEach(r=>{ if(r.type==='outbound-rtp'&&r.kind==='audio'){ bytes+=r.bytesSent; pkts+=r.packetsSent; } });
+    out.push({peer:c.peer, state:pc.connectionState, bytesSent:bytes, packetsSent:pkts});
+  }
+  return {live:live, listeners:listeners.size, connections:out};
+};
+</script>
+</body>
+</html>
